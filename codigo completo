@@ -1,0 +1,541 @@
+library(quantmod)
+library(TTR)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(PerformanceAnalytics)
+library(purrr)
+library(stringr)
+library(readr)  # para write_csv
+library(knitr)
+library(patchwork)  # para juntar os gráficos
+
+# -------------------------------------------
+# Backtest técnico com sinais RSI / Bollinger / MACD,
+# filtro de tendência, custos, stop-loss/take-profit/time-stop,
+# métricas de risco e retorno e gráfico de retorno acumulado.
+#
+# COMENTÁRIOS IMPORTANTES:
+# - "Retorno acumulado" (para plot) é calculado por composição: cumprod(1 + r) - 1.
+#   Isso representa crescimento de 1 unidade de capital reinvestida diariamente.
+# - "Retorno anualizado" usa PerformanceAnalytics::Return.annualized, que
+#   transforma o retorno composto total em taxa equivalente anual (base 252).
+# -------------------------------------------
+
+backtest_completo <- function(
+    ticker,
+    from_date = "2020-01-01",
+    to_date = "2025-10-10",
+    rf_anual = 0.12,          # Taxa livre de risco anual (ex.: 0.12 = 12% a.a.)
+    use_trend_filter = TRUE,  # Aplica filtro de regime por tendência (SMA)
+    trend_n = 200,            # Janela da SMA usada no filtro de tendência
+    trade_cost_bps = 5,       # Custo por mudança de posição (5 bps = 0,05%)
+    stop_loss = NA_real_,     # Stop de perda relativo à entrada (ex.: 0.05 = -5%)
+    take_profit = NA_real_,   # Take-profit relativo à entrada (ex.: 0.08 = +8%)
+    time_stop = NA_integer_   # Time stop em nº de barras (ex.: 10 = 10 dias)
+) {
+  
+  # ============= 1) DADOS E PREÇO AJUSTADO =============
+  # getSymbols baixa OHLCV; usamos preço AJUSTADO (Ad)
+  # pois incorpora proventos e splits, simulando melhor "total return".
+  dados <- suppressWarnings(
+    getSymbols(ticker, from = from_date, to = to_date, auto.assign = FALSE)
+  )
+  if (is.null(dados) || NROW(dados) < 60) stop("Sem dados suficientes para ", ticker)
+  P <- Ad(dados)
+  P <- P[paste0(from_date, "/", to_date)]  # garante o recorte exato
+  if (NROW(P) < 60) stop("Sem dados suficientes para ", ticker, " no intervalo informado.")
+  # Série de preços ajustados
+  ret_d <- dailyReturn(P)        # Retornos diários simples do ativo
+  rf_d  <- xts(rep(rf_anual/252, NROW(P)), order.by = index(P))  # Rf diário ~ a.a./252
+  
+  # ============= 2) GERADORES DE SINAL (−1, 0, +1) =============
+  # Bollinger: reversão à média. Entra long quando fecha abaixo da banda inferior
+  # e short quando fecha acima da banda superior. Sinal 0 quando volta "dentro".
+  bbands_strategy_signals <- function(P) {
+    bb <- BBands(P, n = 15, sd = 2)  # n e sd podem ser tunados
+    s <- ifelse(P < bb$dn, 1,
+                ifelse(P > bb$up, -1, 0))
+    s[is.na(s)] <- 0
+    xts(as.numeric(s), order.by = index(P))
+  }
+  
+  # RSI: reversão à média. Entra long em sobrevenda, short em sobrecompra.
+  # Aqui usei 35/65 (mais frequente que 30/70). Ajuste conforme perfil.
+  rsi_strategy_signals <- function(P) {
+    r <- RSI(P, n = 14)
+    s <- ifelse(r < 35, 1,
+                ifelse(r > 65, -1, 0))
+    s[is.na(s)] <- 0
+    xts(as.numeric(s), order.by = index(P))
+  }
+  
+  # MACD "estado": ao contrário de evento de 1 dia, a posição persiste
+  # enquanto MACD > linha de sinal (long) ou < linha de sinal (short).
+  macd_strategy_state <- function(P) {
+    m <- MACD(P, nFast = 12, nSlow = 26, nSig = 9, maType = "EMA")
+    macd <- m[,1]; sig <- m[,2]
+    s <- ifelse(macd > sig,  1,
+                ifelse(macd < sig, -1, 0))
+    s[is.na(s)] <- 0
+    xts(as.numeric(s), order.by = index(P))
+  }
+  
+  # ============= 3) FILTRO DE TENDÊNCIA (SMA) =============
+  # Define o regime: +1 quando preço > SMA (tendência de alta), −1 quando < SMA.
+  # A ideia é operar reversão/momentum apenas no sentido do regime dominante.
+  trend_filter <- function(P, n = 200) {
+    sma <- SMA(P, n = n)
+    xts(ifelse(P > sma, 1, -1), order.by = index(P))
+  }
+  
+  tf <- if (use_trend_filter) trend_filter(P, trend_n) else xts(rep(0, NROW(P)), order.by = index(P))
+  
+  # Aplica filtro: só deixa passar sinais no MESMO sentido do regime.
+  # Qualquer NA em sinal/filtro vira 0 (sem operação).
+  apply_filter <- function(sig) {
+    if (!use_trend_filter) return(sig)
+    out <- rep(0, NROW(sig))
+    for (i in 1:NROW(sig)) {
+      s <- sig[i]; t <- tf[i]
+      if (is.na(s) || is.na(t)) {
+        out[i] <- 0
+      } else if (s == 1 && t == 1) {
+        out[i] <- 1
+      } else if (s == -1 && t == -1) {
+        out[i] <- -1
+      } else {
+        out[i] <- 0
+      }
+    }
+    xts(out, order.by = index(sig))
+  }
+  
+  # ============= 4) COMBINAÇÕES 2 a 2 =============
+  # STRICT: exige acordo dos dois sinais no MESMO lado para operar.
+  combine_strict <- function(s1, s2) {
+    x <- ifelse(s1==1 & s2==1, 1,
+                ifelse(s1==-1 & s2==-1, -1, 0))
+    xts(as.numeric(x), order.by = index(s1))
+  }
+  # RELAXED: basta um apontar direção E não haver conflito do outro.
+  combine_relaxed <- function(s1, s2) {
+    long  <- (s1==1 | s2==1) & !(s1==-1 | s2==-1)
+    short <- (s1==-1 | s2==-1) & !(s1==1  | s2==1)
+    x <- ifelse(long, 1, ifelse(short, -1, 0))
+    xts(as.numeric(x), order.by = index(s1))
+  }
+  
+  # ============= 5) DE SINAL PARA POSIÇÃO (PERSISTÊNCIA) =============
+  # Para sinais "evento" (BB/RSI): podemos sair no neutro (0) ou manter até sinal oposto.
+  signal_to_position <- function(sig, exit_on_neutral = FALSE) {
+    pos <- rep(0, NROW(sig))
+    for (i in 2:NROW(sig)) {
+      if (sig[i] == 1)       pos[i] <- 1
+      else if (sig[i] == -1) pos[i] <- -1
+      else {
+        pos[i] <- if (exit_on_neutral) 0 else pos[i-1]
+      }
+    }
+    xts(pos, order.by = index(sig))
+  }
+  
+  # MACD estado já é posição diária (−1/0/1).
+  state_to_position <- function(sig_state) xts(as.numeric(sig_state), order.by = index(sig_state))
+  
+  # ============= 6) EXECUÇÃO: CUSTOS, STOPS E TIME STOP =============
+  # Executa a posição desejada pos_target, aplicando:
+  # - custo a cada mudança de posição (bps);
+  # - stop-loss / take-profit relativos ao preço de entrada;
+  # - time-stop em nº de barras.
+  # Gera a SÉRIE DE RETORNOS DIÁRIOS da estratégia (para métricas) e a série de posição.
+  executar_retorno <- function(P, pos_target,
+                               trade_cost_bps = 5,
+                               stop_loss = NA, take_profit = NA, time_stop = NA) {
+    
+    r <- dailyReturn(P)              # retorno do ativo no dia
+    pos_exec <- rep(0, NROW(r))      # posição efetiva executada (-1,0,1)
+    ret_exec <- rep(0, NROW(r))      # retorno diário da estratégia
+    
+    custo <- trade_cost_bps / 10000  # converte bps em decimal (ex.: 5 bps = 0.0005)
+    in_pos <- FALSE
+    dir <- 0
+    entry_price <- NA
+    bars_in_trade <- 0
+    
+    for (i in 2:NROW(r)) {
+      desired <- as.numeric(pos_target[i])   # posição desejada hoje
+      prev    <- as.numeric(pos_exec[i-1])   # posição de ontem
+      
+      # CUSTO: toda vez que a posição muda (0->1, 1->-1, etc.), debita custo fixo
+      if (desired != prev) {
+        ret_exec[i] <- ret_exec[i] - custo
+      }
+      
+      # aplica a posição
+      pos_exec[i] <- desired
+      
+      # Se ficar flat (0), zera estado de trade
+      if (desired == 0) {
+        in_pos <- FALSE
+        entry_price <- NA
+        bars_in_trade <- 0
+        next
+      }
+      
+      # Se entrou hoje (ontem era 0 e hoje != 0), registra "entrada"
+      if (prev == 0 && desired != 0) {
+        in_pos <- TRUE
+        dir <- desired
+        # Entrada ao preço de FECHAMENTO do dia anterior (execução no próximo bar)
+        entry_price <- as.numeric(P[i-1])
+        bars_in_trade <- 0
+      }
+      
+      # Retorno do dia da ESTRATÉGIA = retorno do ativo * direção
+      # (ex.: long ganha com alta; short ganha com queda)
+      ret_day <- as.numeric(r[i]) * desired
+      ret_exec[i] <- ret_exec[i] + ret_day
+      bars_in_trade <- bars_in_trade + 1
+      
+      # STOPS: verificação do ganho/perda acumulado desde a entrada, em preço relativo
+      if (in_pos && !is.na(entry_price)) {
+        pnl <- if (dir == 1) {
+          (as.numeric(P[i]) - entry_price) / entry_price
+        } else {
+          (entry_price - as.numeric(P[i])) / entry_price
+        }
+        
+        hit_sl  <- !is.na(stop_loss)   && pnl <= -abs(stop_loss)   # ex.: −5%
+        hit_tp  <- !is.na(take_profit) && pnl >=  abs(take_profit) # ex.: +8%
+        hit_ttl <- !is.na(time_stop)   && bars_in_trade >= time_stop
+        
+        # se algum stop disparar, fecha posição ao final do dia (zera amanhã)
+        if (hit_sl || hit_tp || hit_ttl) {
+          pos_exec[i] <- 0
+          in_pos <- FALSE
+          entry_price <- NA
+          bars_in_trade <- 0
+        }
+      }
+    }
+    
+    list(returns = xts(ret_exec, order.by = index(r)),  # SÉRIE DE r_t da estratégia
+         position = xts(pos_exec, order.by = index(r))) # posição efetiva (−1/0/1)
+  }
+  
+
+  # Métricas POR TRADE: contam entradas/saídas detectadas na série de posição.
+  # - Hit_Rate      : % de trades positivos
+  # - Expectancy    : média do retorno por trade
+  # - Media_Ganho   : média dos retornos positivos
+  # - Media_Perda   : média dos retornos negativos
+  # - Gain_Loss_Ratio: |Media_Ganho / Media_Perda|
+  analisar_trades <- function(P, pos_xts) {
+    pos   <- as.numeric(pos_xts)
+    dates <- index(pos_xts)
+    
+    trades <- data.frame(
+      entry_date = as.Date(character()),
+      exit_date  = as.Date(character()),
+      direction  = character(),
+      ret        = numeric()
+    )
+    
+    in_trade  <- FALSE
+    entry_idx <- NA
+    
+    for (i in 2:length(pos)) {
+      
+      # Entrada: 0 -> ±1
+      if (!in_trade && pos[i-1] == 0 && pos[i] != 0) {
+        in_trade  <- TRUE
+        entry_idx <- i
+      }
+      
+      # Saída: ±1 -> 0
+      if (in_trade && pos[i-1] != 0 && pos[i] == 0) {
+        
+        dir <- ifelse(pos[i-1] == 1, "long", "short")
+        
+        entry_price <- as.numeric(P[entry_idx - 1])
+        exit_price  <- as.numeric(P[i])
+        
+        ret <- if (dir == "long") {
+          (exit_price - entry_price) / entry_price
+        } else {
+          (entry_price - exit_price) / entry_price
+        }
+        
+        trades <- rbind(
+          trades,
+          data.frame(
+            entry_date = as.Date(dates[entry_idx]),
+            exit_date  = as.Date(dates[i]),
+            direction  = dir,
+            ret        = ret
+          )
+        )
+        
+        in_trade  <- FALSE
+        entry_idx <- NA
+      }
+    }
+    
+    trades
+  }
+  
+  
+  estatisticas_trades <- function(nome, trades) {
+    
+    total_trades <- nrow(trades)
+    
+    if (total_trades == 0) {
+      return(data.frame(
+        Estrategia = nome,
+        Total_Trades = 0,
+        Wins = 0,
+        Losses = 0,
+        Hit_Rate = NA,
+        Expectancy = NA,
+        Media_Ganho = NA,
+        Media_Perda = NA,
+        Gain_Loss_Ratio = NA
+      ))
+    }
+    
+    wins   <- trades$ret[trades$ret > 0]
+    losses <- trades$ret[trades$ret < 0]
+    
+    n_win  <- length(wins)
+    n_loss <- length(losses)
+    
+    hit_rate <- n_win / total_trades
+    
+    media_ganho <- if (n_win > 0) mean(wins) else NA
+    media_perda <- if (n_loss > 0) mean(losses) else NA  # negativa
+    
+    expectancy <- hit_rate * media_ganho +
+      (1 - hit_rate) * media_perda
+    
+    gain_loss_ratio <- if (!is.na(media_perda) && media_perda != 0) {
+      abs(media_ganho / media_perda)
+    } else {
+      NA
+    }
+    
+    data.frame(
+      Estrategia = nome,
+      Total_Trades = total_trades,
+      Wins = n_win,
+      Losses = n_loss,
+      Hit_Rate = round(hit_rate * 100, 2),
+      Expectancy = round(expectancy, 6),
+      Media_Ganho = round(media_ganho, 6),
+      Media_Perda = round(media_perda, 6),
+      Gain_Loss_Ratio = round(gain_loss_ratio, 4)
+    )
+  }
+  
+  
+  # ============= 8) SINAIS, POSIÇÕES E EXECUÇÃO =============
+  # Sinais base filtrados por regime (se habilitado)
+  sig_bb_evt  <- apply_filter(bbands_strategy_signals(P))
+  sig_rsi_evt <- apply_filter(rsi_strategy_signals(P))
+  sig_macd_st <- apply_filter(macd_strategy_state(P))  # já é estado
+  
+  # Posições individuais (evento → posição com saída em 0; estado → posição direta)
+  pos_bb_exit_neutral  <- signal_to_position(sig_bb_evt,  exit_on_neutral = TRUE)
+  pos_rsi_exit_neutral <- signal_to_position(sig_rsi_evt, exit_on_neutral = TRUE)
+  pos_macd             <- state_to_position(sig_macd_st)
+  
+  # Combinações 2 a 2 (strict / relaxed), a partir dos SINAIS filtrados
+  sig_bb_rsi_strict   <- combine_strict(sig_bb_evt,  sig_rsi_evt)
+  sig_bb_rsi_relaxed  <- combine_relaxed(sig_bb_evt, sig_rsi_evt)
+  sig_bb_macd_strict  <- combine_strict(sig_bb_evt,  sig_macd_st)
+  sig_bb_macd_relaxed <- combine_relaxed(sig_bb_evt, sig_macd_st)
+  sig_rsi_macd_strict  <- combine_strict(sig_rsi_evt,  sig_macd_st)
+  sig_rsi_macd_relaxed <- combine_relaxed(sig_rsi_evt, sig_macd_st)
+  
+  # Converter sinais combinados em posição (evento → saída em neutro)
+  pos_bb_rsi_strict    <- signal_to_position(sig_bb_rsi_strict,  exit_on_neutral = TRUE)
+  pos_bb_rsi_relaxed   <- signal_to_position(sig_bb_rsi_relaxed, exit_on_neutral = TRUE)
+  pos_bb_macd_strict   <- signal_to_position(sig_bb_macd_strict,  exit_on_neutral = TRUE)
+  pos_bb_macd_relaxed  <- signal_to_position(sig_bb_macd_relaxed, exit_on_neutral = TRUE)
+  pos_rsi_macd_strict  <- signal_to_position(sig_rsi_macd_strict,  exit_on_neutral = TRUE)
+  pos_rsi_macd_relaxed <- signal_to_position(sig_rsi_macd_relaxed, exit_on_neutral = TRUE)
+  
+  # EXECUTA (gera série de retornos da ESTRATÉGIA já com custos/stops/time-stop)
+  exec <- function(nome, pos) {
+    e <- executar_retorno(
+      P, pos,
+      trade_cost_bps = trade_cost_bps,
+      stop_loss = stop_loss,
+      take_profit = take_profit,
+      time_stop = time_stop
+    )
+    
+    list(
+      nome = nome,
+      ret  = e$returns,          # mantém só se quiser plotar retorno acumulado
+      pos  = e$position,
+      tr   = analisar_trades(P, e$position),
+      tr_stats = NULL
+    )
+  }
+  
+  
+  # Roda todas as variantes
+  res_list <- list(
+    exec("Bollinger", pos_bb_exit_neutral),
+    exec("RSI",       pos_rsi_exit_neutral),
+    exec("MACD",      pos_macd),
+    
+    exec("BB+RSI (strict)",   pos_bb_rsi_strict),
+    exec("BB+RSI (relaxed)",  pos_bb_rsi_relaxed),
+    exec("BB+MACD (strict)",  pos_bb_macd_strict),
+    exec("BB+MACD (relaxed)", pos_bb_macd_relaxed),
+    exec("RSI+MACD (strict)",  pos_rsi_macd_strict),
+    exec("RSI+MACD (relaxed)", pos_rsi_macd_relaxed)
+  )
+  
+  # Estatísticas por trade (contagens e médias)
+  for (k in seq_along(res_list)) {
+    res_list[[k]]$tr_stats <- estatisticas_trades(res_list[[k]]$nome, res_list[[k]]$tr)
+  }
+  
+  # Tabela final: métricas por trade
+  tabela <- bind_rows(lapply(res_list, function(x) x$tr_stats))
+  
+  # ============= 9) RETORNO ACUMULADO (PARA PLOT) =============
+  # Aqui usamos COMPOSIÇÃO DIÁRIA: cumprod(1 + r_t) - 1
+  # Isso simula o crescimento de R$1 reinvestindo continuamente.
+  df_plot <- data.frame(date = index(ret_d))
+  for (k in seq_along(res_list)) {
+    nm <- res_list[[k]]$nome
+    ac <- cumprod(1 + as.numeric(res_list[[k]]$ret)) - 1
+    df_plot[[nm]] <- ac
+  }
+  df_long <- df_plot %>% pivot_longer(-date, names_to = "Estrategia", values_to = "RetAcum")
+  
+  p <- ggplot(df_long, aes(date, RetAcum, color = Estrategia)) +
+    geom_line() +
+    theme_minimal() +
+    labs(title = paste(ticker, "- Retorno Acumulado"),
+         x = "", y = "Retorno Acumulado")
+  
+  # Exibe a tabela (métricas) e o gráfico
+  print(tabela)
+  print(p)
+  
+  # Retorno: objetos para reutilização fora da função (ex.: consolidação multi-ativos)
+  list(
+    estatisticas = tabela,   # data.frame com métricas finais
+    detalhes = res_list,     # lista com séries e trades por estratégia
+    grafico = p              # objeto ggplot2 do retorno acumulado
+  )
+}
+
+
+# ---------------------------
+# 1) Lista de tickers
+# ---------------------------
+tickers <- c(
+  "ABEV3.SA","AZUL4.SA","B3SA3.SA","BBAS3.SA","BBDC3.SA","BBDC4.SA",
+  "BBSE3.SA","BEEF3.SA","BPAC11.SA","BRAP4.SA","BRDT3.SA","BRFS3.SA",
+  "BRKM5.SA","BRML3.SA","BTOW3.SA","CCRO3.SA","CIEL3.SA","CMIG4.SA",
+  "COGN3.SA","CPFE3.SA","CRFB3.SA","CSAN3.SA","CSNA3.SA","CVCB3.SA",
+  "CYRE3.SA","ECOR3.SA","EGIE3.SA","ELET3.SA","ELET6.SA","EMBR3.SA",
+  "ENBR3.SA","ENGI11.SA","EQTL3.SA","EZTC3.SA","FLRY3.SA","GGBR4.SA",
+  "GNDI3.SA","GOAU4.SA","GOLL4.SA","HAPV3.SA","HGTX3.SA","HYPE3.SA",
+  "IGTA3.SA","IRBR3.SA","ITSA4.SA","ITUB4.SA","JBSS3.SA","KLBN11.SA",
+  "LAME4.SA","LREN3.SA","MGLU3.SA","MRFG3.SA","MRVE3.SA","MULT3.SA",
+  "NTCO3.SA","PCAR3.SA","PETR3.SA","PETR4.SA","PRIO3.SA","QUAL3.SA",
+  "RADL3.SA","RAIL3.SA","RENT3.SA","SANB11.SA","SBSP3.SA","SULA11.SA",
+  "SUZB3.SA","TAEE11.SA","TIMS3.SA","TOTS3.SA","UGPA3.SA","USIM5.SA",
+  "VALE3.SA","VIVT4.SA","VVAR3.SA","WEGE3.SA","YDUQ3.SA"
+)
+
+
+run_all <- function(tickers,
+                    from_date = "2020-01-01",
+                    to_date = "2025-10-10",
+                    rf_anual = 0.12,
+                    use_trend_filter = TRUE,
+                    trend_n = 200,
+                    trade_cost_bps = 5,
+                    stop_loss = 0.05,
+                    take_profit = 0.10,
+                    time_stop = 10) {
+  
+  results <- list()
+  all_stats <- list()
+  
+  for (tk in tickers) {
+    cat("Processando:", tk, "...\n")
+    res <- tryCatch(
+      backtest_completo(
+        tk,
+        from_date = from_date,
+        rf_anual = rf_anual,
+        use_trend_filter = use_trend_filter,
+        trend_n = trend_n,
+        trade_cost_bps = trade_cost_bps,
+        stop_loss = stop_loss,
+        take_profit = take_profit,
+        time_stop = time_stop
+      ),
+      error = function(e) {
+        message("Erro em ", tk, ": ", e$message)
+        return(NULL)
+      }
+    )
+    
+    if (!is.null(res)) {
+      results[[tk]] <- res
+      df <- res$estatisticas
+      df$Ticker <- tk
+      all_stats[[tk]] <- df
+    }
+    
+    # (opcional) evitar throttling do Yahoo
+    Sys.sleep(0.5)
+  }
+  
+  stats <- bind_rows(all_stats)
+  
+  # Classificações por tipo de estratégia
+  classify_row <- function(name) {
+    if (name %in% c("Bollinger","RSI","MACD")) {
+      catg <- "Individual"
+    } else if (str_detect(name, "relaxed")) {
+      catg <- "Combinação (relaxed)"
+    } else if (str_detect(name, "strict")) {
+      catg <- "Combinação (strict)"
+    } else {
+      catg <- "Outros"
+    }
+    catg
+  }
+  
+  base_pair <- function(name) {
+    # extrai "base" (e.g., "BB+MACD", "RSI+MACD") ou o próprio nome individual
+    nm <- name
+    nm <- str_replace_all(nm, " \\(strict\\)", "")
+    nm <- str_replace_all(nm, " \\(relaxed\\)", "")
+    nm
+  }
+  
+  stats <- stats %>%
+    mutate(
+      Categoria = purrr::map_chr(Estrategia, classify_row),
+      Base = purrr::map_chr(Estrategia, base_pair)
+    ) %>%
+    select(Ticker, Estrategia, Categoria, Base, everything())
+  
+  list(results = results, stats = stats)
+}
+
+out <- run_all(tickers)
+
+stats <- out$stats
